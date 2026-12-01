@@ -37,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var linkBox: EditText
     private lateinit var qualitySpinner: Spinner
     private lateinit var downloadButton: Button
+    private lateinit var updateButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var status: TextView
 
@@ -119,6 +120,11 @@ class MainActivity : AppCompatActivity() {
         status.setTextIsSelectable(true)
         root.addView(status, params(16))
 
+        updateButton = Button(this)
+        updateButton.text = "تحديث محرك التحميل"
+        updateButton.setOnClickListener { updateEngine() }
+        root.addView(updateButton, params(24))
+
         val scroll = ScrollView(this)
         scroll.addView(root)
         setContentView(scroll)
@@ -141,17 +147,39 @@ class MainActivity : AppCompatActivity() {
     private fun prepareEngine() {
         status.text = "جاري تجهيز التطبيق... (أول مرة بياخد ثواني)"
         downloadButton.isEnabled = false
+        updateButton.isEnabled = false
         Thread {
             try {
                 YoutubeDL.getInstance().init(application)
                 FFmpeg.getInstance().init(application)
                 ready = true
-                runOnUiThread {
-                    status.text = "جاهز. الصق الرابط واضغط تحميل"
-                    downloadButton.isEnabled = true
-                }
+                runOnUiThread { updateEngine() }
             } catch (e: Exception) {
                 runOnUiThread { status.text = "فشل التجهيز: ${e.message}" }
+            }
+        }.start()
+    }
+
+    private fun updateEngine() {
+        if (!ready || busy) return
+        busy = true
+        downloadButton.isEnabled = false
+        updateButton.isEnabled = false
+        status.text = "جاري تحديث محرك التحميل... استنى ثواني"
+        Thread {
+            var msg = ""
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
+                msg = "المحرك جاهز ومحدّث ✅\nالصق الرابط واضغط تحميل"
+            } catch (e: Exception) {
+                msg = "ما قدرتش أحدّث المحرك: ${e.message?.take(200)}\nتأكد من الإنترنت وجرّب زرار التحديث تاني"
+            } finally {
+                busy = false
+            }
+            runOnUiThread {
+                status.text = msg
+                downloadButton.isEnabled = true
+                updateButton.isEnabled = true
             }
         }.start()
     }
@@ -185,6 +213,7 @@ class MainActivity : AppCompatActivity() {
         val choice = qualitySpinner.selectedItemPosition
         busy = true
         downloadButton.isEnabled = false
+        updateButton.isEnabled = false
         progressBar.progress = 0
         progressBar.visibility = View.VISIBLE
         status.text = "جاري التحميل..."
@@ -241,12 +270,19 @@ class MainActivity : AppCompatActivity() {
                     status.text = "تم التحميل ✅\n${file.name}\nمكانه: $where"
                 }
             } catch (e: Exception) {
+                val m = e.message ?: ""
+                val hint = if (m.contains("Precondition") || m.contains("HTTP Error 400")) {
+                    "\n\nجرّب زرار «تحديث محرك التحميل» وبعدين حاول تاني"
+                } else ""
                 runOnUiThread {
-                    status.text = "حصل خطأ: ${e.message?.take(400)}"
+                    status.text = "حصل خطأ: ${m.takeLast(300)}$hint"
                 }
             } finally {
                 busy = false
-                runOnUiThread { downloadButton.isEnabled = true }
+                runOnUiThread {
+                    downloadButton.isEnabled = true
+                    updateButton.isEnabled = true
+                }
             }
         }.start()
     }
