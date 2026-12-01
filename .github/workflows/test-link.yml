@@ -1,0 +1,35 @@
+name: Test Link
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "رابط الفيديو"
+        required: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install yt-dlp and ffmpeg
+        run: |
+          pip install -U yt-dlp
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg
+          yt-dlp --version
+
+      - name: Show available formats
+        env:
+          URL: ${{ github.event.inputs.url }}
+        run: yt-dlp --no-playlist -F "$URL"
+
+      - name: Test download
+        env:
+          URL: ${{ github.event.inputs.url }}
+        run: |
+          yt-dlp --no-playlist -f "bv*[height<=480][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480]+ba/b[height<=480]/b" -o "test.%(ext)s" "$URL"
+          ls -lh test.*
