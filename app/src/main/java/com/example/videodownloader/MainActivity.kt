@@ -2,50 +2,64 @@ package com.example.videodownloader
 
 import android.Manifest
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
-import android.provider.MediaStore
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.webkit.MimeTypeMap
+import android.view.ViewOutlineProvider
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import com.yausername.ffmpeg.FFmpeg
-import com.yausername.youtubedl_android.YoutubeDL
-import com.yausername.youtubedl_android.YoutubeDLRequest
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var linkBox: EditText
+    private lateinit var analyzeButton: TextView
+    private lateinit var previewCard: LinearLayout
+    private lateinit var thumbView: ImageView
+    private lateinit var titleView: TextView
+    private lateinit var metaView: TextView
+    private lateinit var qualityCard: LinearLayout
+    private lateinit var qualityList: LinearLayout
+    private lateinit var extrasCard: LinearLayout
+    private lateinit var subsSwitch: Switch
+    private lateinit var fastSwitch: Switch
     private lateinit var downloadButton: TextView
-    private lateinit var updateButton: TextView
+    private lateinit var activeCard: LinearLayout
+    private lateinit var activeTitle: TextView
     private lateinit var progressBar: ProgressBar
+    private lateinit var cancelButton: TextView
     private lateinit var status: TextView
-    private val chips = mutableListOf<TextView>()
+    private lateinit var updateButton: TextView
+    private lateinit var historyTitle: TextView
+    private lateinit var historyBox: LinearLayout
 
-    @Volatile private var ready = false
     @Volatile private var busy = false
+    private var currentInfo: MediaInfo? = null
+    private var currentLink = ""
     private var selectedQuality = 0
+    private var pendingAnalyze = false
 
     private val cBg = Color.parseColor("#0F1220")
     private val cCard = Color.parseColor("#1A1F36")
@@ -55,6 +69,8 @@ class MainActivity : AppCompatActivity() {
     private val cMuted = Color.parseColor("#9AA3C0")
     private val cOk = Color.parseColor("#2ECC71")
     private val cError = Color.parseColor("#FF6B6B")
+
+    // ---------- أدوات التصميم ----------
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -85,11 +101,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun withRipple(content: GradientDrawable, radiusDp: Int): RippleDrawable {
         val mask = shape(Color.BLACK, radiusDp)
-        return RippleDrawable(
-            ColorStateList.valueOf(Color.parseColor("#33FFFFFF")),
-            content,
-            mask
-        )
+        return RippleDrawable(ColorStateList.valueOf(Color.parseColor("#33FFFFFF")), content, mask)
     }
 
     private fun makeCard(): LinearLayout {
@@ -117,7 +129,7 @@ class MainActivity : AppCompatActivity() {
         b.gravity = Gravity.CENTER
         b.setTypeface(null, if (filled) Typeface.BOLD else Typeface.NORMAL)
         val vPad = if (filled) 16 else 12
-        b.setPadding(dp(16), dp(vPad), dp(16), dp(vPad))
+        b.setPadding(dp(12), dp(vPad), dp(12), dp(vPad))
         b.isClickable = true
         b.background = if (filled) {
             withRipple(gradientShape(16), 16)
@@ -137,20 +149,54 @@ class MainActivity : AppCompatActivity() {
         status.setTextColor(color)
     }
 
-    private fun refreshChips() {
-        for (i in chips.indices) {
-            val selected = i == selectedQuality
-            chips[i].setTextColor(if (selected) Color.WHITE else cMuted)
-            chips[i].background = if (selected) gradientShape(12) else shape(cField, 12)
-        }
+    private fun refreshButtons() {
+        val idle = Core.ready && !busy && !Core.State.running
+        setEnabledUi(analyzeButton, idle)
+        setEnabledUi(updateButton, idle)
+        setEnabledUi(downloadButton, idle && currentInfo != null)
+        fastSwitch.isEnabled = Core.aria2Ready
+        fastSwitch.alpha = if (Core.aria2Ready) 1f else 0.5f
     }
+
+    // ---------- دورة الحياة ----------
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildScreen()
-        handleSharedLink(intent)
+        askNotificationPermission()
+        val shared = sharedLink(intent)
+        if (shared != null) {
+            linkBox.setText(shared)
+            pendingAnalyze = true
+        }
         prepareEngine()
     }
+
+    override fun onStart() {
+        super.onStart()
+        Core.State.listener = { renderProgress() }
+        renderProgress()
+        renderHistory()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        Core.State.listener = null
+    }
+
+    private fun askNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2
+            )
+        }
+    }
+
+    // ---------- بناء الشاشة ----------
 
     private fun buildScreen() {
         window.statusBarColor = cBg
@@ -169,14 +215,14 @@ class MainActivity : AppCompatActivity() {
         root.addView(title, params(0))
 
         val subtitle = TextView(this)
-        subtitle.text = "الصق الرابط واختار الجودة، والباقي علينا"
+        subtitle.text = "الصق الرابط، شوف الجودات وأحجامها، وحمّل"
         subtitle.textSize = 15f
         subtitle.setTextColor(cMuted)
         root.addView(subtitle, params(4))
 
         // كارت الرابط
         val linkCard = makeCard()
-        linkCard.addView(makeLabel("رابط الفيديو"), params(0))
+        linkCard.addView(makeLabel("رابط الفيديو أو قائمة التشغيل"), params(0))
 
         linkBox = EditText(this)
         linkBox.hint = "https://..."
@@ -205,6 +251,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "الحافظة فاضية", Toast.LENGTH_SHORT).show()
             } else {
                 linkBox.setText(extractLink(text))
+                analyze()
             }
         }
         clearBtn.setOnClickListener { linkBox.setText("") }
@@ -216,52 +263,89 @@ class MainActivity : AppCompatActivity() {
         row.addView(clearBtn, lp2)
         linkCard.addView(row, params(10))
 
+        analyzeButton = makeButton("🔍 تحليل الرابط", true)
+        analyzeButton.setOnClickListener { analyze() }
+        linkCard.addView(analyzeButton, params(12))
         root.addView(linkCard, params(24))
 
+        // كارت المعاينة
+        previewCard = makeCard()
+        thumbView = ImageView(this)
+        thumbView.scaleType = ImageView.ScaleType.CENTER_CROP
+        thumbView.background = shape(cField, 14)
+        thumbView.clipToOutline = true
+        thumbView.outlineProvider = ViewOutlineProvider.BACKGROUND
+        previewCard.addView(
+            thumbView,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(190))
+        )
+        titleView = TextView(this)
+        titleView.textSize = 17f
+        titleView.setTextColor(Color.WHITE)
+        titleView.setTypeface(null, Typeface.BOLD)
+        titleView.maxLines = 3
+        titleView.ellipsize = TextUtils.TruncateAt.END
+        previewCard.addView(titleView, params(12))
+        metaView = TextView(this)
+        metaView.textSize = 14f
+        metaView.setTextColor(cMuted)
+        previewCard.addView(metaView, params(4))
+        previewCard.visibility = View.GONE
+        root.addView(previewCard, params(16))
+
         // كارت الجودة
-        val qualityCard = makeCard()
-        qualityCard.addView(makeLabel("الجودة"), params(0))
-        val chipRow = LinearLayout(this)
-        chipRow.orientation = LinearLayout.HORIZONTAL
-        val names = listOf("أفضل جودة", "720p", "480p", "MP3")
-        for (i in names.indices) {
-            val chip = TextView(this)
-            chip.text = names[i]
-            chip.textSize = 14f
-            chip.gravity = Gravity.CENTER
-            chip.setPadding(dp(4), dp(12), dp(4), dp(12))
-            chip.isClickable = true
-            chip.setOnClickListener {
-                selectedQuality = i
-                refreshChips()
-            }
-            val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            lp.marginStart = dp(4)
-            lp.marginEnd = dp(4)
-            chipRow.addView(chip, lp)
-            chips.add(chip)
-        }
-        refreshChips()
-        qualityCard.addView(chipRow, params(10))
+        qualityCard = makeCard()
+        qualityCard.addView(makeLabel("اختار الجودة (الأحجام تقريبية)"), params(0))
+        qualityList = LinearLayout(this)
+        qualityList.orientation = LinearLayout.VERTICAL
+        qualityCard.addView(qualityList, params(0))
+        qualityCard.visibility = View.GONE
         root.addView(qualityCard, params(16))
+
+        // كارت الخيارات
+        extrasCard = makeCard()
+        subsSwitch = Switch(this)
+        subsSwitch.text = "تحميل الترجمة (عربي / إنجليزي) ودمجها في الفيديو"
+        subsSwitch.setTextColor(Color.WHITE)
+        subsSwitch.textSize = 15f
+        subsSwitch.setPadding(dp(4), dp(8), dp(4), dp(8))
+        extrasCard.addView(subsSwitch, params(0))
+        fastSwitch = Switch(this)
+        fastSwitch.text = "وضع التسريع (aria2c)"
+        fastSwitch.setTextColor(Color.WHITE)
+        fastSwitch.textSize = 15f
+        fastSwitch.setPadding(dp(4), dp(8), dp(4), dp(8))
+        extrasCard.addView(fastSwitch, params(4))
+        extrasCard.visibility = View.GONE
+        root.addView(extrasCard, params(16))
 
         // زرار التحميل
         downloadButton = makeButton("تحميل  ⬇", true)
         downloadButton.setOnClickListener { startDownload() }
+        downloadButton.visibility = View.GONE
         root.addView(downloadButton, params(20))
 
-        // شريط التقدم
+        // كارت التحميل الجاري
+        activeCard = makeCard()
+        activeTitle = TextView(this)
+        activeTitle.textSize = 15f
+        activeTitle.setTextColor(Color.WHITE)
+        activeCard.addView(activeTitle, params(0))
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         progressBar.max = 100
         progressBar.progressTintList = ColorStateList.valueOf(cAccent2)
         progressBar.progressBackgroundTintList = ColorStateList.valueOf(cField)
-        progressBar.visibility = View.GONE
-        val pbp = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(8)
-        )
-        pbp.topMargin = dp(16)
-        root.addView(progressBar, pbp)
+        val pbp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(8))
+        pbp.topMargin = dp(12)
+        activeCard.addView(progressBar, pbp)
+        cancelButton = makeButton("✖ إلغاء التحميل", false)
+        cancelButton.setOnClickListener {
+            Thread { Core.cancelCurrent() }.start()
+            showStatus("جاري الإلغاء...")
+        }
+        activeCard.addView(cancelButton, params(12))
+        activeCard.visibility = View.GONE
+        root.addView(activeCard, params(16))
 
         // الحالة
         status = TextView(this)
@@ -275,14 +359,26 @@ class MainActivity : AppCompatActivity() {
         // زرار التحديث
         updateButton = makeButton("🔄 تحديث محرك التحميل", false)
         updateButton.setOnClickListener { updateEngine() }
-        root.addView(updateButton, params(20))
+        root.addView(updateButton, params(16))
+
+        // السجل
+        historyTitle = TextView(this)
+        historyTitle.text = "التحميلات السابقة"
+        historyTitle.textSize = 20f
+        historyTitle.setTextColor(Color.WHITE)
+        historyTitle.setTypeface(null, Typeface.BOLD)
+        historyTitle.visibility = View.GONE
+        root.addView(historyTitle, params(32))
+        historyBox = LinearLayout(this)
+        historyBox.orientation = LinearLayout.VERTICAL
+        root.addView(historyBox, params(0))
 
         val note = TextView(this)
         note.text = "استخدم التطبيق لتحميل المحتوى المسموح لك بتحميله فقط"
         note.textSize = 12f
         note.setTextColor(Color.parseColor("#6B7494"))
         note.gravity = Gravity.CENTER
-        root.addView(note, params(24))
+        root.addView(note, params(28))
 
         val scroll = ScrollView(this)
         scroll.setBackgroundColor(cBg)
@@ -291,75 +387,202 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
     }
 
+    // ---------- الروابط ----------
+
     private fun extractLink(text: String): String {
         val m = Regex("https?://\\S+").find(text)
         return m?.value ?: text.trim()
     }
 
-    private fun handleSharedLink(i: Intent?) {
+    private fun sharedLink(i: Intent?): String? {
         if (i != null && i.action == Intent.ACTION_SEND) {
             val text = i.getStringExtra(Intent.EXTRA_TEXT)
-            if (!text.isNullOrBlank()) {
-                linkBox.setText(extractLink(text))
-            }
+            if (!text.isNullOrBlank()) return extractLink(text)
         }
+        return null
     }
 
+    // ---------- المحرك ----------
+
     private fun prepareEngine() {
+        refreshButtons()
+        if (Core.ready) {
+            engineReady(null)
+            return
+        }
         showStatus("جاري تجهيز التطبيق... (أول مرة بياخد ثواني)")
-        setEnabledUi(downloadButton, false)
-        setEnabledUi(updateButton, false)
+        busy = true
         Thread {
+            var note: String? = null
             try {
-                YoutubeDL.getInstance().init(application)
-                FFmpeg.getInstance().init(application)
-                ready = true
-                runOnUiThread { updateEngine() }
+                Core.init(application)
+                if (Core.updateAgeHours(this) > 12) {
+                    runOnUiThread { showStatus("جاري تحديث محرك التحميل...") }
+                    try {
+                        Core.update(this)
+                    } catch (e: Exception) {
+                        note = "ما قدرتش أحدّث المحرك (هكمل بالنسخة الحالية)"
+                    }
+                }
             } catch (e: Exception) {
-                runOnUiThread { showStatus("فشل التجهيز: ${e.message}", cError) }
+                runOnUiThread {
+                    busy = false
+                    showStatus("فشل التجهيز: ${e.message}", cError)
+                    refreshButtons()
+                }
+                return@Thread
+            }
+            runOnUiThread {
+                busy = false
+                engineReady(note)
             }
         }.start()
     }
 
+    private fun engineReady(note: String?) {
+        refreshButtons()
+        showStatus(note ?: "جاهز. الصق الرابط واضغط تحليل", if (note == null) cMuted else cError)
+        if (pendingAnalyze) {
+            pendingAnalyze = false
+            analyze()
+        }
+        renderProgress()
+    }
+
     private fun updateEngine() {
-        if (!ready || busy) return
+        if (!Core.ready || busy || Core.State.running) return
         busy = true
-        setEnabledUi(downloadButton, false)
-        setEnabledUi(updateButton, false)
+        refreshButtons()
         showStatus("جاري تحديث محرك التحميل... استنى ثواني")
         Thread {
             var msg = ""
             var ok = true
             try {
-                YoutubeDL.getInstance().updateYoutubeDL(applicationContext)
-                msg = "المحرك جاهز ومحدّث ✅\nالصق الرابط واضغط تحميل"
+                Core.update(this)
+                msg = "المحرك جاهز ومحدّث ✅"
             } catch (e: Exception) {
                 ok = false
-                msg = "ما قدرتش أحدّث المحرك: ${e.message?.take(200)}\nتأكد من الإنترنت وجرّب زرار التحديث تاني"
-            } finally {
-                busy = false
+                msg = "ما قدرتش أحدّث المحرك: ${e.message?.take(200)}\nتأكد من الإنترنت وجرّب تاني"
             }
             runOnUiThread {
+                busy = false
                 showStatus(msg, if (ok) cOk else cError)
-                setEnabledUi(downloadButton, true)
-                setEnabledUi(updateButton, true)
+                refreshButtons()
             }
         }.start()
     }
 
-    private fun videoFormat(maxHeight: Int?): String {
-        val h = if (maxHeight != null) "[height<=$maxHeight]" else ""
-        return "bv*$h[ext=mp4]+ba[ext=m4a]/b$h[ext=mp4]/bv*$h+ba/b$h/b"
+    // ---------- التحليل والمعاينة ----------
+
+    private fun hidePreview() {
+        currentInfo = null
+        previewCard.visibility = View.GONE
+        qualityCard.visibility = View.GONE
+        extrasCard.visibility = View.GONE
+        downloadButton.visibility = View.GONE
     }
 
-    private fun startDownload() {
-        if (!ready || busy) return
-
+    private fun analyze() {
+        if (!Core.ready || busy || Core.State.running) return
         val link = extractLink(linkBox.text.toString())
         if (!link.startsWith("http")) {
             showStatus("اكتب أو الصق رابط صحيح الأول", cError)
             return
         }
+        busy = true
+        hidePreview()
+        refreshButtons()
+        showStatus("جاري تحليل الرابط... (ممكن ياخد لحد 20 ثانية)")
+        Thread {
+            try {
+                val info = Core.fetchInfo(link)
+                val bmp = if (info.thumbnail.isNotEmpty()) Core.loadBitmap(info.thumbnail) else null
+                runOnUiThread {
+                    busy = false
+                    showInfo(info, bmp, link)
+                    refreshButtons()
+                }
+            } catch (e: Exception) {
+                val m = e.message ?: ""
+                runOnUiThread {
+                    busy = false
+                    showStatus("حصل خطأ: ${m.takeLast(300)}${Core.errorHint(m)}", cError)
+                    refreshButtons()
+                }
+            }
+        }.start()
+    }
+
+    private fun showInfo(info: MediaInfo, bmp: Bitmap?, link: String) {
+        currentInfo = info
+        currentLink = link
+
+        titleView.text = if (info.isPlaylist) "📚 ${info.title}" else info.title
+        val meta = StringBuilder()
+        if (info.isPlaylist) {
+            meta.append("${info.playlistTotal} فيديو")
+            if (info.playlistTotal > Core.MAX_PLAYLIST) {
+                meta.append(" (هينزّل أول ${Core.MAX_PLAYLIST})")
+            }
+        } else {
+            if (info.uploader.isNotEmpty()) meta.append(info.uploader)
+            if (info.durationSec > 0) {
+                if (meta.isNotEmpty()) meta.append("  •  ")
+                meta.append(Core.fmtDuration(info.durationSec))
+            }
+        }
+        metaView.text = meta.toString()
+        if (bmp != null) {
+            thumbView.setImageBitmap(bmp)
+            thumbView.visibility = View.VISIBLE
+        } else {
+            thumbView.visibility = View.GONE
+        }
+
+        val firstGood = info.options.indexOfFirst { !it.audioOnly && it.height in 1..720 }
+        selectedQuality = if (firstGood >= 0) firstGood else 0
+        rebuildQualityRows()
+
+        previewCard.visibility = View.VISIBLE
+        qualityCard.visibility = View.VISIBLE
+        extrasCard.visibility = View.VISIBLE
+        downloadButton.visibility = View.VISIBLE
+        downloadButton.text = if (info.isPlaylist) {
+            "تحميل ${minOf(info.entryUrls.size, Core.MAX_PLAYLIST)} فيديو  ⬇"
+        } else {
+            "تحميل  ⬇"
+        }
+        showStatus("اختار الجودة واضغط تحميل")
+    }
+
+    private fun rebuildQualityRows() {
+        qualityList.removeAllViews()
+        val info = currentInfo ?: return
+        for (i in info.options.indices) {
+            val o = info.options[i]
+            val size = Core.fmtSize(o.sizeBytes)
+            val row = TextView(this)
+            row.text = if (size.isEmpty()) o.label else "${o.label}   •   $size"
+            row.textSize = 16f
+            row.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            row.setPadding(dp(16), dp(14), dp(16), dp(14))
+            row.isClickable = true
+            val sel = i == selectedQuality
+            row.setTextColor(if (sel) Color.WHITE else cMuted)
+            row.background = if (sel) gradientShape(12) else shape(cField, 12)
+            row.setOnClickListener {
+                selectedQuality = i
+                rebuildQualityRows()
+            }
+            qualityList.addView(row, params(8))
+        }
+    }
+
+    // ---------- التحميل ----------
+
+    private fun startDownload() {
+        val info = currentInfo ?: return
+        if (!Core.ready || Core.State.running || busy) return
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             ContextCompat.checkSelfPermission(
@@ -373,117 +596,128 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val choice = selectedQuality
-        busy = true
-        setEnabledUi(downloadButton, false)
-        setEnabledUi(updateButton, false)
-        progressBar.progress = 0
-        progressBar.visibility = View.VISIBLE
-        showStatus("جاري التحميل...")
+        if (selectedQuality !in info.options.indices) selectedQuality = 0
+        val opt = info.options[selectedQuality]
+        val urls = ArrayList<String>()
+        if (info.isPlaylist) {
+            urls.addAll(info.entryUrls.take(Core.MAX_PLAYLIST))
+        } else {
+            urls.add(currentLink)
+        }
+        if (urls.isEmpty()) {
+            showStatus("القائمة فاضية", cError)
+            return
+        }
 
-        val workDir = File(getExternalFilesDir(null) ?: filesDir, "downloads")
-        workDir.deleteRecursively()
-        workDir.mkdirs()
-
-        Thread {
-            try {
-                val request = YoutubeDLRequest(link)
-                request.addOption("-o", workDir.absolutePath + "/%(title).80s.%(ext)s")
-                request.addOption("--no-playlist")
-                when (choice) {
-                    0 -> {
-                        request.addOption("-f", videoFormat(null))
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    1 -> {
-                        request.addOption("-f", videoFormat(720))
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    2 -> {
-                        request.addOption("-f", videoFormat(480))
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    else -> {
-                        request.addOption("-f", "ba/b")
-                        request.addOption("-x")
-                        request.addOption("--audio-format", "mp3")
-                    }
-                }
-
-                YoutubeDL.getInstance().execute(request, null) { progress, _, _ ->
-                    val p = progress.toInt().coerceIn(0, 100)
-                    runOnUiThread {
-                        progressBar.progress = p
-                        showStatus("جاري التحميل... $p%")
-                    }
-                }
-
-                val file = workDir.listFiles()
-                    ?.filter {
-                        it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl")
-                    }
-                    ?.maxByOrNull { it.lastModified() }
-                    ?: throw Exception("مفيش ملف اتحمّل")
-
-                runOnUiThread { showStatus("جاري الحفظ في المعرض...") }
-                val where = saveToGallery(file)
-
-                runOnUiThread {
-                    progressBar.progress = 100
-                    showStatus("تم التحميل ✅\n${file.name}\nمكانه: $where", cOk)
-                }
-            } catch (e: Exception) {
-                val m = e.message ?: ""
-                val hint = when {
-                    m.contains("Precondition") || m.contains("HTTP Error 400") ||
-                        m.contains("JavaScript") ->
-                        "\n\nجرّب زرار «تحديث محرك التحميل» وبعدين حاول تاني"
-                    m.contains("Sign in") || m.contains("not a bot") ->
-                        "\n\nيوتيوب طلب تأكيد إنك مش روبوت. جرّب تغيّر الشبكة (واي فاي أو بيانات) أو حاول بعد شوية"
-                    else -> ""
-                }
-                runOnUiThread {
-                    showStatus("حصل خطأ: ${m.takeLast(300)}$hint", cError)
-                }
-            } finally {
-                busy = false
-                runOnUiThread {
-                    setEnabledUi(downloadButton, true)
-                    setEnabledUi(updateButton, true)
-                }
-            }
-        }.start()
+        try {
+            DownloadService.start(
+                this,
+                urls,
+                opt.height,
+                opt.audioOnly,
+                subsSwitch.isChecked,
+                fastSwitch.isChecked && Core.aria2Ready,
+                if (info.isPlaylist) "قائمة تشغيل" else info.title
+            )
+            showStatus("بدأ التحميل في الخلفية. تقدر تقفل الشاشة أو تخرج من التطبيق")
+            renderProgress()
+        } catch (e: Exception) {
+            Core.State.running = false
+            showStatus("ما قدرتش أبدأ التحميل: ${e.message}", cError)
+            refreshButtons()
+        }
     }
 
-    private fun saveToGallery(file: File): String {
-        val ext = file.extension.lowercase()
-        val isAudio = ext in listOf("mp3", "m4a", "opus", "aac", "ogg", "wav")
-        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-            ?: (if (isAudio) "audio/mpeg" else "video/mp4")
-        val folder = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues()
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)
-            values.put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/VideoDownloader")
-            val collection = if (isAudio) {
-                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            }
-            val uri = contentResolver.insert(collection, values)
-                ?: throw Exception("ما قدرتش أحفظ الملف")
-            contentResolver.openOutputStream(uri)?.use { out ->
-                file.inputStream().use { input -> input.copyTo(out) }
-            }
+    private fun renderProgress() {
+        val st = Core.State
+        if (st.running) {
+            activeCard.visibility = View.VISIBLE
+            val pct = if (st.indeterminate) "" else " ${st.progress}%"
+            val head = if (st.total > 1) "${st.title} (${st.index}/${st.total})" else st.title
+            activeTitle.text = head + pct
+            progressBar.isIndeterminate = st.indeterminate
+            if (!st.indeterminate) progressBar.progress = st.progress
         } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(folder), "VideoDownloader")
-            dir.mkdirs()
-            val target = File(dir, file.name)
-            file.copyTo(target, overwrite = true)
-            MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), null, null)
+            activeCard.visibility = View.GONE
+            if (st.message.isNotEmpty()) {
+                showStatus(st.message, if (st.messageOk) cOk else cError)
+                st.message = ""
+                renderHistory()
+            }
         }
-        return "$folder/VideoDownloader"
+        refreshButtons()
+    }
+
+    // ---------- السجل ----------
+
+    private fun renderHistory() {
+        historyBox.removeAllViews()
+        val items = Core.loadHistory(this)
+        historyTitle.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
+        for (item in items) {
+            historyBox.addView(historyRow(item), params(10))
+        }
+    }
+
+    private fun historyRow(item: HistoryItem): View {
+        val card = makeCard()
+        val t = TextView(this)
+        t.text = (if (item.isAudio) "🎵 " else "🎬 ") + item.title
+        t.textSize = 15f
+        t.setTextColor(Color.WHITE)
+        t.maxLines = 2
+        t.ellipsize = TextUtils.TruncateAt.END
+        card.addView(t, params(0))
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        val play = makeButton("▶ تشغيل", false)
+        val share = makeButton("↗ مشاركة", false)
+        val del = makeButton("🗑 حذف", false)
+
+        play.setOnClickListener {
+            if (item.uri.isEmpty()) {
+                Toast.makeText(this, "الملف مش متاح", Toast.LENGTH_SHORT).show()
+            } else {
+                val i = Intent(this, PlayerActivity::class.java)
+                i.data = Uri.parse(item.uri)
+                startActivity(i)
+            }
+        }
+        share.setOnClickListener {
+            if (item.uri.isEmpty()) {
+                Toast.makeText(this, "الملف مش متاح", Toast.LENGTH_SHORT).show()
+            } else {
+                val s = Intent(Intent.ACTION_SEND)
+                s.type = if (item.mime.isEmpty()) "video/*" else item.mime
+                s.putExtra(Intent.EXTRA_STREAM, Uri.parse(item.uri))
+                s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(Intent.createChooser(s, "مشاركة"))
+            }
+        }
+        del.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setMessage("تحذف الملف ده نهائياً من الهاتف؟")
+                .setPositiveButton("حذف") { _, _ ->
+                    Core.deleteMedia(this, item.uri)
+                    Core.removeHistory(this, item.uri)
+                    renderHistory()
+                }
+                .setNegativeButton("إلغاء", null)
+                .show()
+        }
+
+        val a = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        a.marginEnd = dp(4)
+        val b = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        b.marginStart = dp(4)
+        b.marginEnd = dp(4)
+        val c = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        c.marginStart = dp(4)
+        row.addView(play, a)
+        row.addView(share, b)
+        row.addView(del, c)
+        card.addView(row, params(10))
+        return card
     }
 }
