@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
+import android.widget.Toast
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -102,16 +103,39 @@ object Core {
         ready = true
     }
 
+    // بيرجع رقم كبير (9999) لو لازم نحدّث دلوقتي، و0 لو لأ:
+    // لازم يعدي يوم على آخر تحديث ناجح، و3 ساعات على آخر محاولة
     fun updateAgeHours(ctx: Context): Long {
-        val last = ctx.getSharedPreferences("meta", Context.MODE_PRIVATE).getLong("lastUpdate", 0L)
-        if (last == 0L) return 9999L
-        return (System.currentTimeMillis() - last) / 3600000L
+        val p = ctx.getSharedPreferences("meta", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val lastOk = p.getLong("lastUpdate", 0L)
+        val lastTry = p.getLong("lastAttempt", 0L)
+        val okAge = if (lastOk == 0L) 9999L else (now - lastOk) / 3600000L
+        val tryAge = if (lastTry == 0L) 9999L else (now - lastTry) / 3600000L
+        return if (okAge >= 24L && tryAge >= 3L) 9999L else 0L
     }
 
     fun update(ctx: Context) {
-        YoutubeDL.getInstance().updateYoutubeDL(ctx.applicationContext)
-        ctx.getSharedPreferences("meta", Context.MODE_PRIVATE)
-            .edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
+        val app = ctx.applicationContext
+        val prefs = app.getSharedPreferences("meta", Context.MODE_PRIVATE)
+        prefs.edit().putLong("lastAttempt", System.currentTimeMillis()).apply()
+        var error: Exception? = null
+        val t = Thread {
+            try {
+                YoutubeDL.getInstance().updateYoutubeDL(app)
+            } catch (e: Exception) {
+                error = e
+            }
+        }
+        t.isDaemon = true
+        t.start()
+        t.join(30000L)
+        if (t.isAlive) {
+            throw Exception("التحديث بطيء (النت ضعيف). هكمل بالنسخة الحالية")
+        }
+        val err = error
+        if (err != null) throw err
+        prefs.edit().putLong("lastUpdate", System.currentTimeMillis()).apply()
     }
 
     fun videoFormat(maxHeight: Int): String {
@@ -140,8 +164,21 @@ object Core {
         }
     }
 
+    // بيطلّع سطور الخطأ المهمة بس بدل الرسالة الطويلة
+    fun cleanError(m: String): String {
+        val lines = m.lines().filter { it.contains("ERROR") }
+        val picked = if (lines.isNotEmpty()) {
+            lines.takeLast(2).joinToString("\n")
+        } else {
+            m.takeLast(300)
+        }
+        return picked.trim()
+    }
+
     fun errorHint(m: String): String {
         return when {
+            m.contains("429") || m.contains("Too Many Requests") ->
+                "\n\nيوتيوب بيحد من الطلبات مؤقتاً. استنى شوية وحاول تاني، وجرّب من غير الترجمة"
             m.contains("Precondition") || m.contains("HTTP Error 400") || m.contains("JavaScript") ->
                 "\n\nجرّب زرار «تحديث محرك التحميل» وبعدين حاول تاني"
             m.contains("Sign in") || m.contains("not a bot") ->
@@ -182,7 +219,11 @@ object Core {
         req.addOption("--no-playlist")
         req.addOption("--flat-playlist")
         req.addOption("--no-warnings")
-        val resp = YoutubeDL.getInstance().execute(req, null) { _, _, _ -> }
+        val resp = try {
+            YoutubeDL.getInstance().execute(req, null) { _, _, _ -> }
+        } catch (e: Exception) {
+            throw Exception(cleanError(e.message ?: ""))
+        }
         val raw = resp.out
         val start = raw.indexOf('{')
         if (start < 0) throw Exception("ما قدرتش أقرأ معلومات الفيديو")
@@ -287,6 +328,13 @@ object Core {
         }
     }
 
+    private fun toast(ctx: Context, msg: String) {
+        val app = ctx.applicationContext
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(app, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+
     fun downloadOne(
         ctx: Context,
         url: String,
@@ -297,9 +345,17 @@ object Core {
         onProgress: (Int) -> Unit
     ): File {
         val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "downloads")
-        val attempts = if (fast && aria2Ready) listOf(true, false) else listOf(false)
+        val wantAria = fast && aria2Ready
+        val wantSubs = subs && !audioOnly
+
+        // كل محاولة: (aria2c، الترجمة). لو فشلت بنجرّب من غيرهم
+        val attempts = ArrayList<Pair<Boolean, Boolean>>()
+        attempts.add(Pair(wantAria, wantSubs))
+        if (wantSubs) attempts.add(Pair(wantAria, false))
+        if (wantAria) attempts.add(Pair(false, false))
+
         var lastError: Exception? = null
-        for (useAria in attempts) {
+        for ((useAria, useSubs) in attempts) {
             if (State.cancelRequested) break
             dir.deleteRecursively()
             dir.mkdirs()
@@ -314,10 +370,10 @@ object Core {
                 } else {
                     req.addOption("-f", videoFormat(height))
                     req.addOption("--merge-output-format", "mp4")
-                    if (subs) {
+                    if (useSubs) {
                         req.addOption("--write-subs")
                         req.addOption("--write-auto-subs")
-                        req.addOption("--sub-langs", "ar.*,en.*,-live_chat")
+                        req.addOption("--sub-langs", "ar,en")
                         req.addOption("--embed-subs")
                     }
                 }
@@ -338,9 +394,12 @@ object Core {
             } catch (e: Exception) {
                 lastError = e
                 if (State.cancelRequested) break
+                if (useSubs) {
+                    toast(ctx, "الترجمة مش متاحة دلوقتي، هنحمّل الفيديو من غيرها")
+                }
             }
         }
-        throw lastError ?: Exception("تم الإلغاء")
+        throw Exception(cleanError(lastError?.message ?: "تم الإلغاء"))
     }
 
     fun saveToGallery(ctx: Context, file: File): SavedFile {
