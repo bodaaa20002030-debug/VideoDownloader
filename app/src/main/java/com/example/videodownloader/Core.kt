@@ -21,6 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -40,7 +41,14 @@ class MediaInfo(
     val isPlaylist: Boolean,
     val playlistTotal: Int,
     val entryUrls: List<String>,
-    val options: List<QualityOption>
+    val options: List<QualityOption>,
+    val infoPath: String
+)
+
+class QuickInfo(
+    val title: String,
+    val uploader: String,
+    val thumbnail: String
 )
 
 class HistoryItem(
@@ -73,12 +81,21 @@ object Core {
         @Volatile var index = 0
         @Volatile var total = 0
         @Volatile var progress = 0
+        @Volatile var stage = 0
         @Volatile var indeterminate = false
         @Volatile var title = ""
         @Volatile var message = ""
         @Volatile var messageOk = true
         @Volatile var currentProcessId = ""
         @Volatile var listener: (() -> Unit)? = null
+
+        fun stageText(): String {
+            return when (stage) {
+                0 -> "جاري تجهيز الفيديو..."
+                1 -> if (indeterminate) "جاري التحميل..." else "جاري التحميل $progress%"
+                else -> "جاري الحفظ في المعرض..."
+            }
+        }
 
         fun fire() {
             val l = listener ?: return
@@ -103,8 +120,7 @@ object Core {
         ready = true
     }
 
-    // بيرجع رقم كبير (9999) لو لازم نحدّث دلوقتي، و0 لو لأ:
-    // لازم يعدي يوم على آخر تحديث ناجح، و3 ساعات على آخر محاولة
+    // بيرجع 9999 لو لازم نحدّث دلوقتي، و0 لو لأ
     fun updateAgeHours(ctx: Context): Long {
         val p = ctx.getSharedPreferences("meta", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
@@ -164,7 +180,6 @@ object Core {
         }
     }
 
-    // بيطلّع سطور الخطأ المهمة بس بدل الرسالة الطويلة
     fun cleanError(m: String): String {
         val lines = m.lines().filter { it.contains("ERROR") }
         val picked = if (lines.isNotEmpty()) {
@@ -191,7 +206,7 @@ object Core {
         }
     }
 
-    private fun genericOptions(): List<QualityOption> = listOf(
+    fun genericOptions(): List<QualityOption> = listOf(
         QualityOption("أفضل جودة", 0, false, 0L),
         QualityOption("720p", 720, false, 0L),
         QualityOption("480p", 480, false, 0L),
@@ -213,21 +228,64 @@ object Core {
         return sizeOf(f) > sizeOf(cur)
     }
 
-    fun fetchInfo(url: String): MediaInfo {
+    fun looksLikePlaylist(url: String): Boolean {
+        val u = url.lowercase()
+        if (u.contains("/playlist")) return true
+        return u.contains("list=") && !u.contains("v=") &&
+            !u.contains("youtu.be/") && !u.contains("/shorts/")
+    }
+
+    // معاينة سريعة (اسم + صورة) من غير ما نشغّل المحرك
+    fun quickInfo(url: String): QuickInfo? {
+        val low = url.lowercase()
+        val endpoint = when {
+            low.contains("youtube.com") || low.contains("youtu.be") ->
+                "https://www.youtube.com/oembed?format=json&url="
+            low.contains("tiktok.com") ->
+                "https://www.tiktok.com/oembed?url="
+            else -> return null
+        }
+        return try {
+            val conn = URL(endpoint + URLEncoder.encode(url, "UTF-8")).openConnection()
+            conn.connectTimeout = 4000
+            conn.readTimeout = 4000
+            val body = conn.getInputStream().bufferedReader().use { it.readText() }
+            val o = JSONObject(body)
+            val title = o.str("title")
+            if (title.isEmpty()) {
+                null
+            } else {
+                QuickInfo(title, o.str("author_name"), o.str("thumbnail_url"))
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun cancelProcess(pid: String) {
+        try {
+            YoutubeDL.getInstance().destroyProcessById(pid)
+        } catch (e: Exception) {
+        }
+    }
+
+    fun fetchInfo(ctx: Context, url: String, processId: String): MediaInfo {
         val req = YoutubeDLRequest(url)
         req.addOption("--dump-single-json")
         req.addOption("--no-playlist")
         req.addOption("--flat-playlist")
         req.addOption("--no-warnings")
+        req.addOption("--cache-dir", File(ctx.cacheDir, "ytdlp").absolutePath)
         val resp = try {
-            YoutubeDL.getInstance().execute(req, null) { _, _, _ -> }
+            YoutubeDL.getInstance().execute(req, processId) { _, _, _ -> }
         } catch (e: Exception) {
             throw Exception(cleanError(e.message ?: ""))
         }
         val raw = resp.out
         val start = raw.indexOf('{')
         if (start < 0) throw Exception("ما قدرتش أقرأ معلومات الفيديو")
-        val json = JSONObject(raw.substring(start))
+        val jsonText = raw.substring(start)
+        val json = JSONObject(jsonText)
 
         if (json.optString("_type", "video") == "playlist") {
             val entries = json.optJSONArray("entries") ?: JSONArray()
@@ -250,8 +308,18 @@ object Core {
                 true,
                 urls.size,
                 urls,
-                genericOptions()
+                genericOptions(),
+                ""
             )
+        }
+
+        // بنحفظ معلومات الفيديو عشان التحميل ما يعيدش الاستخراج
+        var infoPath = ""
+        try {
+            val f = File(ctx.cacheDir, "info.json")
+            f.writeText(jsonText)
+            infoPath = f.absolutePath
+        } catch (e: Exception) {
         }
 
         val title = json.str("title").ifEmpty { "فيديو" }
@@ -288,10 +356,12 @@ object Core {
             opts.add(QualityOption("${h}p", h, false, size))
         }
         if (opts.isEmpty()) {
-            return MediaInfo(title, uploader, duration, thumb, false, 0, emptyList(), genericOptions())
+            return MediaInfo(
+                title, uploader, duration, thumb, false, 0, emptyList(), genericOptions(), infoPath
+            )
         }
         opts.add(QualityOption("صوت فقط (MP3)", 0, true, bestAudio))
-        return MediaInfo(title, uploader, duration, thumb, false, 0, emptyList(), opts)
+        return MediaInfo(title, uploader, duration, thumb, false, 0, emptyList(), opts, infoPath)
     }
 
     fun loadBitmap(url: String): Bitmap? {
@@ -321,10 +391,7 @@ object Core {
         State.cancelRequested = true
         val pid = State.currentProcessId
         if (pid.isNotEmpty()) {
-            try {
-                YoutubeDL.getInstance().destroyProcessById(pid)
-            } catch (e: Exception) {
-            }
+            cancelProcess(pid)
         }
     }
 
@@ -335,9 +402,12 @@ object Core {
         }
     }
 
+    private class Attempt(val aria: Boolean, val subs: Boolean, val info: Boolean)
+
     fun downloadOne(
         ctx: Context,
         url: String,
+        infoPath: String,
         height: Int,
         audioOnly: Boolean,
         subs: Boolean,
@@ -347,15 +417,17 @@ object Core {
         val dir = File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "downloads")
         val wantAria = fast && aria2Ready
         val wantSubs = subs && !audioOnly
+        val useInfo = infoPath.isNotEmpty() && File(infoPath).exists()
 
-        // كل محاولة: (aria2c، الترجمة). لو فشلت بنجرّب من غيرهم
-        val attempts = ArrayList<Pair<Boolean, Boolean>>()
-        attempts.add(Pair(wantAria, wantSubs))
-        if (wantSubs) attempts.add(Pair(wantAria, false))
-        if (wantAria) attempts.add(Pair(false, false))
+        // المحاولات بالترتيب: لو فشلت واحدة بنجرّب اللي بعدها
+        val attempts = ArrayList<Attempt>()
+        attempts.add(Attempt(wantAria, wantSubs, useInfo))
+        if (useInfo) attempts.add(Attempt(wantAria, wantSubs, false))
+        if (wantSubs) attempts.add(Attempt(wantAria, false, false))
+        if (wantAria) attempts.add(Attempt(false, false, false))
 
         var lastError: Exception? = null
-        for ((useAria, useSubs) in attempts) {
+        for ((i, a) in attempts.withIndex()) {
             if (State.cancelRequested) break
             dir.deleteRecursively()
             dir.mkdirs()
@@ -363,6 +435,10 @@ object Core {
                 val req = YoutubeDLRequest(url)
                 req.addOption("-o", dir.absolutePath + "/%(title).80s.%(ext)s")
                 req.addOption("--no-playlist")
+                req.addOption("--cache-dir", File(ctx.cacheDir, "ytdlp").absolutePath)
+                if (a.info) {
+                    req.addOption("--load-info-json", infoPath)
+                }
                 if (audioOnly) {
                     req.addOption("-f", "ba/b")
                     req.addOption("-x")
@@ -370,31 +446,44 @@ object Core {
                 } else {
                     req.addOption("-f", videoFormat(height))
                     req.addOption("--merge-output-format", "mp4")
-                    if (useSubs) {
+                    if (a.subs) {
                         req.addOption("--write-subs")
                         req.addOption("--write-auto-subs")
                         req.addOption("--sub-langs", "ar,en")
                         req.addOption("--embed-subs")
                     }
                 }
-                if (useAria) {
+                if (a.aria) {
                     req.addOption("--downloader", "libaria2c.so")
                     req.addOption("--downloader-args", "aria2c:-x 16 -s 16 -k 1M")
                 }
-                State.indeterminate = useAria
+
+                State.progress = 0
+                State.stage = if (a.aria) 1 else 0
+                State.indeterminate = true
                 val pid = "dl-" + System.currentTimeMillis()
                 State.currentProcessId = pid
                 onProgress(0)
+
+                var shown = 0
                 YoutubeDL.getInstance().execute(req, pid) { p, _, _ ->
-                    onProgress(p.toInt().coerceIn(0, 100))
+                    val v = p.toInt().coerceIn(0, 100)
+                    if (State.stage == 0) {
+                        State.stage = 1
+                        State.indeterminate = false
+                    }
+                    if (v > shown) shown = v
+                    onProgress(shown)
                 }
+
                 val f = pickResult(dir)
                 if (f != null) return f
                 throw Exception("مفيش ملف اتحمّل")
             } catch (e: Exception) {
                 lastError = e
                 if (State.cancelRequested) break
-                if (useSubs) {
+                val next = attempts.getOrNull(i + 1)
+                if (a.subs && next != null && !next.subs) {
                     toast(ctx, "الترجمة مش متاحة دلوقتي، هنحمّل الفيديو من غيرها")
                 }
             }
