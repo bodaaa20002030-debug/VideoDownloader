@@ -23,6 +23,7 @@ class DownloadService : Service() {
         const val NOTIF_DONE_ID = 2
         const val ACTION_CANCEL = "com.example.videodownloader.CANCEL"
         const val EXTRA_URLS = "urls"
+        const val EXTRA_INFO = "info"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_AUDIO = "audio"
         const val EXTRA_SUBS = "subs"
@@ -32,6 +33,7 @@ class DownloadService : Service() {
         fun start(
             ctx: Context,
             urls: ArrayList<String>,
+            infoPath: String,
             height: Int,
             audioOnly: Boolean,
             subs: Boolean,
@@ -44,11 +46,13 @@ class DownloadService : Service() {
             st.index = 0
             st.total = urls.size
             st.progress = 0
-            st.indeterminate = false
+            st.stage = 0
+            st.indeterminate = true
             st.title = title
             st.message = ""
             val i = Intent(ctx, DownloadService::class.java)
             i.putStringArrayListExtra(EXTRA_URLS, urls)
+            i.putExtra(EXTRA_INFO, infoPath)
             i.putExtra(EXTRA_HEIGHT, height)
             i.putExtra(EXTRA_AUDIO, audioOnly)
             i.putExtra(EXTRA_SUBS, subs)
@@ -72,7 +76,7 @@ class DownloadService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIF_ID,
-            buildOngoing("جاري التحضير...", 0, true),
+            buildOngoing("تحميل الفيديو", "جاري التحضير...", 0, true),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
         )
 
@@ -86,6 +90,7 @@ class DownloadService : Service() {
         if (Core.State.workerActive) return START_NOT_STICKY
 
         val urls = intent.getStringArrayListExtra(EXTRA_URLS) ?: arrayListOf()
+        val infoPath = intent.getStringExtra(EXTRA_INFO) ?: ""
         val height = intent.getIntExtra(EXTRA_HEIGHT, 0)
         val audioOnly = intent.getBooleanExtra(EXTRA_AUDIO, false)
         val subs = intent.getBooleanExtra(EXTRA_SUBS, false)
@@ -100,7 +105,7 @@ class DownloadService : Service() {
         } catch (e: Exception) {
         }
 
-        Thread { runJob(urls, height, audioOnly, subs, fast, title) }.start()
+        Thread { runJob(urls, infoPath, height, audioOnly, subs, fast, title) }.start()
         return START_NOT_STICKY
     }
 
@@ -112,7 +117,12 @@ class DownloadService : Service() {
         }
     }
 
-    private fun buildOngoing(text: String, progress: Int, indeterminate: Boolean): Notification {
+    private fun buildOngoing(
+        title: String,
+        text: String,
+        progress: Int,
+        indeterminate: Boolean
+    ): Notification {
         val open = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -125,7 +135,7 @@ class DownloadService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("تحميل الفيديو")
+            .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
@@ -137,15 +147,15 @@ class DownloadService : Service() {
 
     private fun update() {
         val st = Core.State
-        val pct = if (st.indeterminate) "" else " ${st.progress}%"
-        val text = if (st.total > 1) "${st.title} (${st.index}/${st.total})$pct" else "${st.title}$pct"
+        val head = if (st.total > 1) "(${st.index}/${st.total}) ${st.title}" else st.title
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildOngoing(text, st.progress, st.indeterminate))
+        nm.notify(NOTIF_ID, buildOngoing(head, st.stageText(), st.progress, st.indeterminate))
         st.fire()
     }
 
     private fun runJob(
         urls: List<String>,
+        infoPath: String,
         height: Int,
         audioOnly: Boolean,
         subs: Boolean,
@@ -161,18 +171,25 @@ class DownloadService : Service() {
                 if (st.cancelRequested) break
                 st.index = idx + 1
                 st.progress = 0
-                st.indeterminate = false
-                st.title = if (urls.size > 1) "فيديو ${idx + 1} من ${urls.size}" else baseTitle
+                st.stage = 0
+                st.indeterminate = true
+                st.title = baseTitle
                 update()
                 try {
-                    val file = Core.downloadOne(this, url, height, audioOnly, subs, fast) { p ->
-                        if (p != st.progress) {
-                            st.progress = p
-                            update()
-                        }
+                    val file = Core.downloadOne(
+                        this,
+                        url,
+                        if (urls.size == 1) infoPath else "",
+                        height,
+                        audioOnly,
+                        subs,
+                        fast
+                    ) { p ->
+                        st.progress = p
+                        update()
                     }
+                    st.stage = 2
                     st.indeterminate = true
-                    st.title = "جاري الحفظ في المعرض..."
                     update()
                     val saved = Core.saveToGallery(this, file)
                     Core.addHistory(
