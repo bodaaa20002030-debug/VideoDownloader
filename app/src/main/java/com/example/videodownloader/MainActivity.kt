@@ -56,6 +56,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var historyBox: LinearLayout
 
     @Volatile private var busy = false
+    private var loadingFull = false
+    private var analysisToken = 0
+    private var infoProcessId = ""
     private var currentInfo: MediaInfo? = null
     private var currentLink = ""
     private var selectedQuality = 0
@@ -152,7 +155,7 @@ class MainActivity : AppCompatActivity() {
     private fun refreshButtons() {
         val idle = Core.ready && !busy && !Core.State.running
         setEnabledUi(analyzeButton, idle)
-        setEnabledUi(updateButton, idle)
+        setEnabledUi(updateButton, idle && !loadingFull)
         setEnabledUi(downloadButton, idle && currentInfo != null)
         fastSwitch.isEnabled = Core.aria2Ready
         fastSwitch.alpha = if (Core.aria2Ready) 1f else 0.5f
@@ -450,7 +453,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateEngine() {
-        if (!Core.ready || busy || Core.State.running) return
+        if (!Core.ready || busy || Core.State.running || loadingFull) return
         busy = true
         refreshButtons()
         showStatus("جاري تحديث محرك التحميل... استنى ثواني")
@@ -480,6 +483,18 @@ class MainActivity : AppCompatActivity() {
         qualityCard.visibility = View.GONE
         extrasCard.visibility = View.GONE
         downloadButton.visibility = View.GONE
+        thumbView.setImageDrawable(null)
+        thumbView.visibility = View.GONE
+    }
+
+    private fun cancelAnalysis() {
+        if (!loadingFull) return
+        loadingFull = false
+        analysisToken++
+        val pid = infoProcessId
+        if (pid.isNotEmpty()) {
+            Thread { Core.cancelProcess(pid) }.start()
+        }
     }
 
     private fun analyze() {
@@ -489,31 +504,88 @@ class MainActivity : AppCompatActivity() {
             showStatus("اكتب أو الصق رابط صحيح الأول", cError)
             return
         }
-        busy = true
+
+        cancelAnalysis()
+        val token = ++analysisToken
+        loadingFull = true
         hidePreview()
         refreshButtons()
-        showStatus("جاري تحليل الرابط... (ممكن ياخد لحد 20 ثانية)")
+        showStatus("جاري تحليل الرابط...")
+        val pid = "info-" + System.currentTimeMillis()
+        infoProcessId = pid
+
+        // المرحلة الأولى: معاينة سريعة (اسم + صورة)
+        if (!Core.looksLikePlaylist(link)) {
+            Thread {
+                val q = Core.quickInfo(link)
+                if (q != null) {
+                    val bmp = if (q.thumbnail.isNotEmpty()) Core.loadBitmap(q.thumbnail) else null
+                    runOnUiThread {
+                        if (token == analysisToken && loadingFull && currentInfo == null) {
+                            showQuick(q, bmp, link)
+                        }
+                    }
+                }
+            }.start()
+        }
+
+        // المرحلة التانية: التحليل الكامل (الجودات الحقيقية)
         Thread {
             try {
-                val info = Core.fetchInfo(link)
-                val bmp = if (info.thumbnail.isNotEmpty()) Core.loadBitmap(info.thumbnail) else null
+                val info = Core.fetchInfo(applicationContext, link, pid)
                 runOnUiThread {
-                    busy = false
-                    showInfo(info, bmp, link)
+                    if (token != analysisToken) return@runOnUiThread
+                    loadingFull = false
+                    showFull(info, link)
                     refreshButtons()
                 }
             } catch (e: Exception) {
                 val m = e.message ?: ""
                 runOnUiThread {
-                    busy = false
-                    showStatus("حصل خطأ: ${m.takeLast(300)}${Core.errorHint(m)}", cError)
+                    if (token != analysisToken) return@runOnUiThread
+                    loadingFull = false
+                    if (currentInfo != null) {
+                        showStatus("ما قدرتش أجيب الأحجام الحقيقية، تقدر تحمّل بالجودات العامة")
+                    } else {
+                        showStatus("حصل خطأ: ${m.takeLast(300)}${Core.errorHint(m)}", cError)
+                    }
                     refreshButtons()
                 }
             }
         }.start()
     }
 
-    private fun showInfo(info: MediaInfo, bmp: Bitmap?, link: String) {
+    private fun showQuick(q: QuickInfo, bmp: Bitmap?, link: String) {
+        val info = MediaInfo(
+            q.title, q.uploader, 0, q.thumbnail, false, 0,
+            emptyList(), Core.genericOptions(), ""
+        )
+        displayInfo(info, bmp, link)
+        showStatus("تقدر تبدأ التحميل دلوقتي، أو استنى لحد ما تظهر الأحجام الحقيقية ⏳")
+        refreshButtons()
+    }
+
+    private fun showFull(info: MediaInfo, link: String) {
+        displayInfo(info, null, link)
+        if (thumbView.drawable == null && info.thumbnail.isNotEmpty()) {
+            val token = analysisToken
+            Thread {
+                val b = Core.loadBitmap(info.thumbnail)
+                if (b != null) {
+                    runOnUiThread {
+                        if (token == analysisToken) {
+                            thumbView.setImageBitmap(b)
+                            thumbView.visibility = View.VISIBLE
+                        }
+                    }
+                }
+            }.start()
+        }
+        showStatus("اختار الجودة واضغط تحميل")
+    }
+
+    private fun displayInfo(info: MediaInfo, bmp: Bitmap?, link: String) {
+        val prev = currentInfo?.options?.getOrNull(selectedQuality)
         currentInfo = info
         currentLink = link
 
@@ -532,15 +604,25 @@ class MainActivity : AppCompatActivity() {
             }
         }
         metaView.text = meta.toString()
+
         if (bmp != null) {
             thumbView.setImageBitmap(bmp)
             thumbView.visibility = View.VISIBLE
         } else {
-            thumbView.visibility = View.GONE
+            thumbView.visibility = if (thumbView.drawable != null) View.VISIBLE else View.GONE
         }
 
-        val firstGood = info.options.indexOfFirst { !it.audioOnly && it.height in 1..720 }
-        selectedQuality = if (firstGood >= 0) firstGood else 0
+        // نحافظ على الجودة اللي اختارها لو لسه موجودة، وإلا نختار 720p أو أقل
+        var idx = -1
+        if (prev != null) {
+            idx = info.options.indexOfFirst {
+                it.audioOnly == prev.audioOnly && it.height == prev.height
+            }
+        }
+        if (idx < 0) {
+            idx = info.options.indexOfFirst { !it.audioOnly && it.height in 1..720 }
+        }
+        selectedQuality = if (idx >= 0) idx else 0
         rebuildQualityRows()
 
         previewCard.visibility = View.VISIBLE
@@ -552,7 +634,6 @@ class MainActivity : AppCompatActivity() {
         } else {
             "تحميل  ⬇"
         }
-        showStatus("اختار الجودة واضغط تحميل")
     }
 
     private fun rebuildQualityRows() {
@@ -609,17 +690,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // لو التحليل الكامل لسه شغال، بنوقفه ونبدأ التحميل على طول
+        cancelAnalysis()
+
         try {
             DownloadService.start(
                 this,
                 urls,
+                info.infoPath,
                 opt.height,
                 opt.audioOnly,
                 subsSwitch.isChecked,
                 fastSwitch.isChecked && Core.aria2Ready,
                 if (info.isPlaylist) "قائمة تشغيل" else info.title
             )
-            showStatus("بدأ التحميل في الخلفية. تقدر تقفل الشاشة أو تخرج من التطبيق")
             renderProgress()
         } catch (e: Exception) {
             Core.State.running = false
@@ -632,11 +716,11 @@ class MainActivity : AppCompatActivity() {
         val st = Core.State
         if (st.running) {
             activeCard.visibility = View.VISIBLE
-            val pct = if (st.indeterminate) "" else " ${st.progress}%"
             val head = if (st.total > 1) "${st.title} (${st.index}/${st.total})" else st.title
-            activeTitle.text = head + pct
+            activeTitle.text = head + "\n" + st.stageText()
             progressBar.isIndeterminate = st.indeterminate
             if (!st.indeterminate) progressBar.progress = st.progress
+            showStatus("التحميل شغال في الخلفية، تقدر تقفل الشاشة أو تخرج من التطبيق")
         } else {
             activeCard.visibility = View.GONE
             if (st.message.isNotEmpty()) {
