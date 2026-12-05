@@ -274,6 +274,7 @@ object Core {
         req.addOption("--dump-single-json")
         req.addOption("--no-playlist")
         req.addOption("--flat-playlist")
+        Cookies.addTo(ctx, req, url)
         req.addOption("--no-warnings")
         req.addOption("--cache-dir", File(ctx.cacheDir, "ytdlp").absolutePath)
         val resp = try {
@@ -434,6 +435,7 @@ object Core {
             try {
                 val req = YoutubeDLRequest(url)
                 req.addOption("-o", dir.absolutePath + "/%(title).80s.%(ext)s")
+                Cookies.addTo(ctx, req, url)
                 req.addOption("--no-playlist")
                 req.addOption("--cache-dir", File(ctx.cacheDir, "ytdlp").absolutePath)
                 if (a.info) {
