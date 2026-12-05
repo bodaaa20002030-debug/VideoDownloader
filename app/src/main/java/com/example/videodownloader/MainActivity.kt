@@ -166,6 +166,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildScreen()
+        Tiles.attach(this)
         askNotificationPermission()
         val shared = sharedLink(intent)
         if (shared != null) {
