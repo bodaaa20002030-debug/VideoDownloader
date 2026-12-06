@@ -66,6 +66,11 @@ object Tiles {
             val content = act.findViewById<ViewGroup>(android.R.id.content)
             val scroll = content.getChildAt(0) as? ScrollView ?: return
             val root = scroll.getChildAt(0) as? LinearLayout ?: return
+
+            // هوية التطبيق: الاسم والوصف في أعلى الشاشة
+            (root.getChildAt(0) as? TextView)?.text = "SnapFetch"
+            (root.getChildAt(1) as? TextView)?.text = "منصة تحميل الفيديو"
+
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
