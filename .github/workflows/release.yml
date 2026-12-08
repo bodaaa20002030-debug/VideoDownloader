@@ -1,0 +1,50 @@
+name: Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "رقم الإصدار (مثال: 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+
+      - name: Build signed release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          APP_VERSION: ${{ github.event.inputs.version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: gradle assembleRelease -PappVersion="$APP_VERSION" -PrunNumber="$RUN_NUMBER"
+
+      - name: Rename APK
+        env:
+          APP_VERSION: ${{ github.event.inputs.version }}
+        run: cp app/build/outputs/apk/release/app-release.apk "SnapFetch-v${APP_VERSION}.apk"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          gh release create "v${APP_VERSION}" "SnapFetch-v${APP_VERSION}.apk" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "SnapFetch v${APP_VERSION}" \
+            --notes "نسخة جديدة من SnapFetch. حمّل ملف APK وثبّته."
