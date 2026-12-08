@@ -31,6 +31,9 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.startapp.sdk.ads.banner.Banner
+import com.startapp.sdk.adsbase.StartAppAd
+import com.startapp.sdk.adsbase.StartAppSDK
 
 class MainActivity : AppCompatActivity() {
 
@@ -165,6 +168,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        StartAppSDK.setTestAdsEnabled(true)
         buildScreen()
         Tiles.attach(this)
         askNotificationPermission()
@@ -364,6 +368,16 @@ class MainActivity : AppCompatActivity() {
         updateButton = makeButton("🔄 تحديث محرك التحميل", false)
         updateButton.setOnClickListener { updateEngine() }
         root.addView(updateButton, params(16))
+
+        // إعلان البانر (Start.io)
+        val banner = Banner(this)
+        val bannerParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        )
+        bannerParams.gravity = Gravity.CENTER_HORIZONTAL
+        bannerParams.topMargin = dp(16)
+        root.addView(banner, bannerParams)
 
         // السجل
         historyTitle = TextView(this)
@@ -706,6 +720,7 @@ class MainActivity : AppCompatActivity() {
                 if (info.isPlaylist) "قائمة تشغيل" else info.title
             )
             renderProgress()
+            StartAppAd.showAd(this)
         } catch (e: Exception) {
             Core.State.running = false
             showStatus("ما قدرتش أبدأ التحميل: ${e.message}", cError)
