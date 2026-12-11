@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var thumbView: ImageView
     private lateinit var titleView: TextView
     private lateinit var metaView: TextView
+    private lateinit var previewButton: TextView
     private lateinit var qualityCard: LinearLayout
     private lateinit var qualityList: LinearLayout
     private lateinit var extrasCard: LinearLayout
@@ -294,6 +295,10 @@ class MainActivity : AppCompatActivity() {
         metaView.textSize = 14f
         metaView.setTextColor(cMuted)
         previewCard.addView(metaView, params(4))
+        previewButton = makeButton("▶ شغّل معاينة قبل التحميل", false)
+        previewButton.setOnClickListener { playPreview() }
+        previewButton.visibility = View.GONE
+        previewCard.addView(previewButton, params(12))
         previewCard.visibility = View.GONE
         root.addView(previewCard, params(16))
 
@@ -481,6 +486,7 @@ class MainActivity : AppCompatActivity() {
     private fun hidePreview() {
         currentInfo = null
         previewCard.visibility = View.GONE
+        previewButton.visibility = View.GONE
         qualityCard.visibility = View.GONE
         extrasCard.visibility = View.GONE
         downloadButton.visibility = View.GONE
@@ -613,6 +619,10 @@ class MainActivity : AppCompatActivity() {
             thumbView.visibility = if (thumbView.drawable != null) View.VISIBLE else View.GONE
         }
 
+        // زرار المعاينة بيظهر بس لما نكون جبنا معلومات الفيديو الكاملة
+        previewButton.visibility =
+            if (!info.isPlaylist && info.infoPath.isNotEmpty()) View.VISIBLE else View.GONE
+
         // نحافظ على الجودة اللي اختارها لو لسه موجودة، وإلا نختار 720p أو أقل
         var idx = -1
         if (prev != null) {
@@ -635,6 +645,29 @@ class MainActivity : AppCompatActivity() {
         } else {
             "تحميل  ⬇"
         }
+    }
+
+    private fun playPreview() {
+        val info = currentInfo ?: return
+        if (info.infoPath.isEmpty()) return
+        showStatus("جاري تجهيز المعاينة...")
+        Thread {
+            val src = Preview.pick(info.infoPath)
+            runOnUiThread {
+                if (src == null) {
+                    showStatus("المعاينة مش متاحة للفيديو ده. حمّله وشغّله من السجل", cError)
+                } else {
+                    showStatus("المعاينة بتستهلك من باقة الإنترنت زي أي مشاهدة")
+                    val i = Intent(this, PlayerActivity::class.java)
+                    i.data = Uri.parse(src.url)
+                    i.putExtra("title", info.title)
+                    val hb = Bundle()
+                    for ((k, v) in src.headers) hb.putString(k, v)
+                    i.putExtra("headers", hb)
+                    startActivity(i)
+                }
+            }
+        }.start()
     }
 
     private fun rebuildQualityRows() {
@@ -766,6 +799,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 val i = Intent(this, PlayerActivity::class.java)
                 i.data = Uri.parse(item.uri)
+                i.putExtra("title", item.title)
                 startActivity(i)
             }
         }
